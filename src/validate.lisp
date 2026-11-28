@@ -412,11 +412,16 @@
     (intern (string-upcase (symbol-name sym)) :keyword)))
 
 (eval-when (:compile-toplevel :load-toplevel :execute)
-  (defun make-rule-class-symbol (tag suffix)
-    (intern (format nil "~A~A"
-                    tag
-                    suffix)
-            (find-package :list-validate.internal))))
+  (defun make-rule-class-symbol (tag suffix class-table)
+    (or (gethash tag class-table)
+        (let ((package (symbol-package tag)))
+          (if package
+              (let ((name (package-name package)))
+                ;; Separate compilations must agree even when names contain colons.
+                (intern (format nil "~D:~A:~A~A"
+                                (length name) name (symbol-name tag) suffix)
+                        :list-validate.internal))
+              (gensym suffix))))))
 
 (eval-when (:compile-toplevel :load-toplevel :execute)
   (defun normalize-method-qualifier (qualifier)
@@ -472,10 +477,7 @@
          (arg-style (gethash tag arg-style-table :fixed))
          (normalized-args
            (if (eq arg-style :rest-into-single-slot)
-               (if (and (= (length args) 1)
-                        (listp (car args)))
-                   (list (car args))
-                   (list args))
+               (list args)
                args)))
     (when (null class)
       (error "Undefined ~A rule: ~S" kind rule))
@@ -519,11 +521,6 @@
   (and (numberp val)
        (<= min-value val)))
 
-(define-validator :integer :around (val)
-  (if (null val)
-      nil
-      (next-validator)))
-
 (define-validator (:and &rest rules) (val validate)
   (every #'(lambda (rule)
              (funcall validate rule val))
@@ -539,7 +536,8 @@
       (let* ((arg (first lambda-list))
              (resolver-arg (or (second lambda-list)
                                (gensym "VALIDATE-")))
-             (class-name (make-rule-class-symbol tag "-VALIDATOR-RULE"))
+             (class-name (make-rule-class-symbol tag "-VALIDATOR-RULE"
+                                                 *validate-rule-class-table*))
              (next-fn-sym (intern "NEXT-VALIDATOR" *package*))
              (slot-defs (mapcar #'(lambda (name)
                                     `(,name :initarg ,(symbol->keyword name)))
@@ -606,11 +604,6 @@
            (values nil nil))))
     (t (values nil nil))))
 
-(define-parser :integer :around (val)
-  (if (numberp val)
-      (next-parser)
-      (values nil nil)))
-
 (define-parser (:or &rest rules) (val parse)
   (dolist (rule rules (values nil nil))
     (multiple-value-bind (ok parsed)
@@ -628,7 +621,8 @@
       (let* ((arg (first lambda-list))
              (resolver-arg (or (second lambda-list)
                                (gensym "PARSE-")))
-             (class-name (make-rule-class-symbol tag "-PARSER-RULE"))
+             (class-name (make-rule-class-symbol tag "-PARSER-RULE"
+                                                 *parse-rule-class-table*))
              (next-fn-sym (intern "NEXT-PARSER" *package*))
              (slot-defs (mapcar #'(lambda (name)
                                     `(,name :initarg ,(symbol->keyword name)))

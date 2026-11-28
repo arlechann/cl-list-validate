@@ -1,6 +1,8 @@
 (defpackage list-validate/tests/validate
   (:use :cl
         :rove))
+(defpackage #:list-validate/tests/rules-a)
+(defpackage #:list-validate/tests/rules-b)
 (in-package :list-validate/tests/validate)
 
 (defclass broken-print-object () ())
@@ -326,6 +328,29 @@
                 name)
               nil)
           (list-validate:validation-error () t)))))
+
+(list-validate:define-validator list-validate/tests/rules-a::shared (value)
+  (integerp value))
+
+(list-validate:define-validator list-validate/tests/rules-b::shared (value)
+  (stringp value))
+
+(list-validate:define-parser list-validate/tests/rules-a::shared (value)
+  (values t (list :a value)))
+
+(list-validate:define-parser list-validate/tests/rules-b::shared (value)
+  (values t (list :b value)))
+
+(deftest custom-rules-are-package-scoped
+  (testing "別パッケージで定義された同名の検証ルールをそれぞれ適用できる"
+    (ok (eql 10 (list-validate:validate 10 '(list-validate/tests/rules-a::shared))))
+    (ok (equal "10" (list-validate:validate "10" '(list-validate/tests/rules-b::shared))))
+    (ok (handler-case
+            (progn (list-validate:validate "10" '(list-validate/tests/rules-a::shared)) nil)
+          (list-validate:validation-error () t))))
+  (testing "別パッケージで定義された同名のパースルールをそれぞれ適用できる"
+    (ok (equal '(:a "10") (list-validate:parse "10" '(list-validate/tests/rules-a::shared))))
+    (ok (equal '(:b "10") (list-validate:parse "10" '(list-validate/tests/rules-b::shared))))))
 
 (deftest define-validator-detects-empty-arg-redefinition
   (testing "define-validator は0引数ルールの不整合再定義を検出する"
@@ -667,6 +692,15 @@
         (ok (equal :id (list-validate:validation-parse-error-field e)))
         (ok (equal "x" (list-validate:validation-parse-error-value e)))
         (ok (equal '(:integer) (list-validate:validation-parse-error-rules e)))))))
+
+(deftest single-parameterized-rest-rule
+  (testing "検証ルール :or に引数付きのルールを1個渡せる"
+    (ok (eql 2 (list-validate:validate 2 '((:or (:min 1))))))
+    (ok (handler-case
+            (progn (list-validate:validate 0 '((:or (:min 1)))) nil)
+          (list-validate:validation-error () t))))
+  (testing "パースルール :chain に引数付きのルールを1個渡せる"
+    (ok (eql 10 (list-validate:parse nil '((:chain (:default 10))))))))
 
 (deftest validator-or-not-rules
   (testing "validator :or/:not ルールが動作する"
