@@ -169,9 +169,9 @@ make test
 - `(:or &rest rules)`: いずれかのルールが成功
 - `(:and &rest rules)`: 全てのルールが成功
 - `(:not rule)`: ルール結果を否定
-- `(:min min-value)`: 数値が下限以上
-- `(:max max-value)`: 数値が上限以下
-- `(:between min max)`: 数値が範囲内
+- `(:min min-value)`: 実数が実数の下限以上
+- `(:max max-value)`: 実数が実数の上限以下
+- `(:between min max)`: 実数が実数の範囲内（両端を含む）
 - `(:min-length n)`: `sequence` 長が `n` 以上
 - `(:length n)`: 文字列長が `n` と一致
 - `(:max-length n)`: `sequence` 長が `n` 以下
@@ -179,6 +179,8 @@ make test
 - `(:list &rest rules)`: リストの各要素を順に検証
 - `(:alist &rest key-rule-pairs)`: alist のキー単位で検証
 - `(:plist &rest key-rule-pairs)`: plist のキー単位で検証
+
+リストやシーケンスを要求するルールは、末尾が `nil` のリストを受け付けます。循環リストを検出すると、その値のルール評価を中断してエラーにします。
 
 ### Parser ルール
 
@@ -214,6 +216,10 @@ make test
 - `(:chain &rest rules)`: `:and` 同様に前から順に parser を適用
 - `(:list &rest rules)`: `sequence` を `list` に変換し、 `rules` で要素単位でパース
 - `(:map rule)`: `sequence` の全要素に同一 parser を適用
+
+数値パーサーは10進表記を受け付けます。`:float` と `:number` は `1.25` や `-1.25e+2` を浮動小数に変換します。指数マーカーのない小数や `e` 指数では単精度を使い、`s`、`f`、`d`、`l` で精度を指定できます。前後の空白を許容する場合は、数値パーサーの前に `:trim` を指定します。
+
+要素ルールを指定しない `:list` パーサーは、空のシーケンスを空リスト（`nil`）に変換します。
 
 ## ルールの簡単な使用例
 

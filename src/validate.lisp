@@ -9,10 +9,11 @@
    (rules :initarg :rules
           :reader validation-error-rules))
   (:report (lambda (c s)
-             (format s "Validation Error: ~@[field = ~S, ~]value = ~S, rules = ~S"
-                     (validation-error-field c)
-                     (validation-error-value c)
-                     (validation-error-rules c)))))
+             (let ((*print-circle* t))
+               (format s "Validation Error: ~@[field = ~S, ~]value = ~S, rules = ~S"
+                       (validation-error-field c)
+                       (validation-error-value c)
+                       (validation-error-rules c))))))
 
 (define-condition validation-parse-error (simple-error)
   ((field :initarg :field
@@ -23,10 +24,24 @@
    (rules :initarg :rules
           :reader validation-parse-error-rules))
   (:report (lambda (c s)
-             (format s "Parse Error: ~@[field = ~S, ~]value = ~S, rules = ~S"
-                     (validation-parse-error-field c)
-                     (validation-parse-error-value c)
-                     (validation-parse-error-rules c)))))
+             (let ((*print-circle* t))
+               (format s "Parse Error: ~@[field = ~S, ~]value = ~S, rules = ~S"
+                       (validation-parse-error-field c)
+                       (validation-parse-error-value c)
+                       (validation-parse-error-rules c))))))
+
+(define-condition circular-list-input (error) ())
+
+(defun proper-list-p (value)
+  (and (listp value)
+       (handler-case
+           (if (list-length value)
+               t
+               (error 'circular-list-input))
+         (type-error () nil))))
+
+(defun proper-sequence-p (value)
+  (or (vectorp value) (proper-list-p value)))
 
 (eval-when (:compile-toplevel :load-toplevel :execute)
   (defun rule-tag (rule)
@@ -693,7 +708,9 @@
                      (or (null val) (rec (cdr rest-rules)))))
                  (and (funcall (get-validator1 rule) val)
                       (rec (cdr rest-rules))))))
-      (rec rules))))
+      ;; Handle cycles outside the rule combinators so they cannot mask them.
+      (handler-case (rec rules)
+        (circular-list-input () nil)))))
 
 (defun build-parser (rules)
   (let ((parsers (mapcar #'get-parser1 rules)))
@@ -706,7 +723,8 @@
                    (if ok
                        (rec parsed (cdr rest-parsers))
                        (values nil nil)))))
-        (rec val parsers)))))
+        (handler-case (rec val parsers)
+          (circular-list-input () (values nil nil)))))))
 
 (defun normalize-validate-rules (rules)
   (if rules

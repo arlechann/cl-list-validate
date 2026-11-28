@@ -1,20 +1,88 @@
 (in-package #:list-validate)
 
-(defun %parse-float-string (s)
-  (let ((*read-eval* nil))
-    (multiple-value-bind (obj pos)
-        (ignore-errors (read-from-string s nil nil))
-      (if (and obj
-               (= pos (length s))
-               (floatp obj))
-          (values t obj)
-          (values nil nil)))))
-
-(defun %parse-number-string (s)
-  (let ((int (ignore-errors (parse-integer s :junk-allowed nil))))
-    (when int
-      (return-from %parse-number-string (values t int))))
-  (%parse-float-string s))
+(defun %parse-decimal-string (text kind)
+  (let* ((end (length text))
+         (position 0)
+         ;; A binary digit bound is conservative in decimal. Allow the
+         ;; entire mantissa to offset the exponent before ruling it out.
+         (exponent-limit
+           (+ end
+              (load-time-value
+               (integer-length
+                (max (numerator (rational most-positive-long-float))
+                     (denominator (rational least-positive-long-float))))
+               t))))
+    (labels ((peek ()
+               (when (< position end)
+                 (char text position)))
+             (read-sign ()
+               (case (peek)
+                 (#\+ (incf position) 1)
+                 (#\- (incf position) -1)
+                 (otherwise 1)))
+             (read-digits (value &optional limit)
+               (loop for character = (peek)
+                     for digit = (and character (digit-char-p character 10))
+                     while digit
+                     do (incf position)
+                        ;; Once out of range, consume the remaining digits
+                        ;; without constructing an arbitrarily large exponent.
+                        (when (or (null limit) (<= value limit))
+                          (setf value (+ (* value 10) digit))))
+               value))
+      (let* ((sign (read-sign))
+             (integer-start position)
+             (mantissa (read-digits 0))
+             (integer-digits (- position integer-start))
+             (fraction-digits 0)
+             (decimal-point (eql (peek) #\.)))
+        (when decimal-point
+          (incf position)
+          (let ((fraction-start position))
+            (setf mantissa (read-digits mantissa)
+                  fraction-digits (- position fraction-start))))
+        (when (zerop (+ integer-digits fraction-digits))
+          (return-from %parse-decimal-string (values nil nil)))
+        (when (and (= position end) (not decimal-point))
+          (return-from %parse-decimal-string
+            (if (eq kind :float)
+                (values nil nil)
+                (values t (* sign mantissa)))))
+        (when (eq kind :integer)
+          (return-from %parse-decimal-string (values nil nil)))
+        (let* ((marker (peek))
+               (format (case (and marker (char-downcase marker))
+                         ((nil #\e #\f) 1.0f0)
+                         (#\s 1.0s0)
+                         (#\d 1.0d0)
+                         (#\l 1.0l0)))
+               (exponent 0))
+          (unless format
+            (return-from %parse-decimal-string (values nil nil)))
+          (if marker
+              (progn
+                (incf position)
+                (let* ((exponent-sign (read-sign))
+                       (exponent-start position)
+                       (magnitude (read-digits 0 exponent-limit)))
+                  (when (= position exponent-start)
+                    (return-from %parse-decimal-string (values nil nil)))
+                  (setf exponent (* exponent-sign magnitude))))
+              (when (zerop fraction-digits)
+                (return-from %parse-decimal-string (values nil nil))))
+          (unless (= position end)
+            (return-from %parse-decimal-string (values nil nil)))
+          (when (and (not (zerop mantissa)) (> exponent exponent-limit))
+            (return-from %parse-decimal-string (values nil nil)))
+          (handler-case
+              (let ((value (if (or (zerop mantissa)
+                                   (< exponent (- exponent-limit)))
+                               (float 0 format)
+                               (float (* mantissa
+                                         (expt 10 (- exponent fraction-digits)))
+                                      format))))
+                (values t (if (minusp sign) (- value) value)))
+            (arithmetic-error () (values nil nil))))))))
 
 (defun %split-string (s sep)
   (let* ((sep-string
@@ -58,10 +126,7 @@
     (integer
      (values t val))
     (string
-     (let ((parsed (ignore-errors (parse-integer val :junk-allowed nil))))
-       (if parsed
-           (values t parsed)
-           (values nil nil))))
+     (%parse-decimal-string val :integer))
     (t
      (values nil nil))))
 
@@ -70,7 +135,7 @@
     (float
      (values t val))
     (string
-     (%parse-float-string val))
+     (%parse-decimal-string val :float))
     (t
      (values nil nil))))
 
@@ -79,7 +144,7 @@
     (number
      (values t val))
     (string
-     (%parse-number-string val))
+     (%parse-decimal-string val :number))
     (t
      (values nil nil))))
 
@@ -169,7 +234,7 @@
       (values nil nil)))
 
 (define-parser (:join sep) (val)
-  (if (typep val 'sequence)
+  (if (proper-sequence-p val)
       (values t (%string-join (coerce val 'list) sep))
       (values nil nil)))
 
@@ -209,12 +274,9 @@
         (setf current parsed)))))
 
 (define-parser (:list &rest rules) (val parse)
-  (let ((list-value (cond
-                      ((listp val) val)
-                      ((typep val 'sequence) (coerce val 'list))
-                      (t nil))))
-    (unless list-value
-      (return-from :list (values nil nil)))
+  (unless (proper-sequence-p val)
+    (return-from :list (values nil nil)))
+  (let ((list-value (coerce val 'list)))
     (unless rules
       (return-from :list (values t list-value)))
     (when (/= (length list-value) (length rules))
@@ -230,7 +292,7 @@
       (values t (nreverse parsed-elements)))))
 
 (define-parser (:map rule) (val parse)
-  (unless (typep val 'sequence)
+  (unless (proper-sequence-p val)
     (return-from :map (values nil nil)))
   (let ((results nil))
     (loop for element in (coerce val 'list)

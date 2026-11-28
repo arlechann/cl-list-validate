@@ -19,6 +19,7 @@
                :rove)
   :components ((:module "tests"
                 :components
-                ((:file "validate"))))
+                ((:file "validate")
+                 (:file "rules"))))
   :description "Test system for list-validate"
   :perform (test-op (op c) (symbol-call :rove :run c)))
