@@ -2,26 +2,28 @@
 
 (define-condition validation-error (simple-error)
   ((field :initarg :field
+          :initform nil
           :reader validation-error-field)
    (value :initarg :value
           :reader validation-error-value)
    (rules :initarg :rules
           :reader validation-error-rules))
   (:report (lambda (c s)
-             (format s "Validation Error: field = ~S, value = ~S, rules = ~S"
+             (format s "Validation Error: ~@[field = ~S, ~]value = ~S, rules = ~S"
                      (validation-error-field c)
                      (validation-error-value c)
                      (validation-error-rules c)))))
 
 (define-condition validation-parse-error (simple-error)
   ((field :initarg :field
+          :initform nil
           :reader validation-parse-error-field)
    (value :initarg :value
           :reader validation-parse-error-value)
    (rules :initarg :rules
           :reader validation-parse-error-rules))
   (:report (lambda (c s)
-             (format s "Parse Error: field = ~S, value = ~S, rules = ~S"
+             (format s "Parse Error: ~@[field = ~S, ~]value = ~S, rules = ~S"
                      (validation-parse-error-field c)
                      (validation-parse-error-value c)
                      (validation-parse-error-rules c)))))
@@ -38,26 +40,8 @@
          (cdr rule))))
 
 (eval-when (:compile-toplevel :load-toplevel :execute)
-  (defun parse+validate-rules (vkr)
-    (let ((sections (cddr vkr))
-          (parse-rules nil)
-          (validate-rules nil))
-      (dolist (section sections)
-        (unless (and (consp section)
-                     (symbolp (car section)))
-          (error "parse+validate section must be a list: ~S" section))
-        (ecase (car section)
-          (:parse
-           (setf parse-rules (append parse-rules (cdr section))))
-          (:validate
-           (setf validate-rules (append validate-rules (cdr section))))))
-      (values (if parse-rules parse-rules '(:identity))
-              validate-rules))))
-
-(eval-when (:compile-toplevel :load-toplevel :execute)
-  (defun parse+validate-list-rules (vr)
-    (let ((sections (cdr vr))
-          (parse-rules nil)
+  (defun split-parse+validate-rules (sections)
+    (let ((parse-rules nil)
           (validate-rules nil))
       (dolist (section sections)
         (unless (and (consp section)
@@ -187,7 +171,7 @@
            (configs (mapcar (lambda (vr)
                               (incf index)
                               (multiple-value-bind (parse-rules validate-rules)
-                                  (parse+validate-list-rules vr)
+                                  (split-parse+validate-rules (list-entry-rules vr))
                                 (list (list-entry-variable vr)
                                       index
                                       parse-rules
@@ -198,9 +182,8 @@
            (rest-start (length normal-rules))
            (rest-config (when rest-entry
                           (multiple-value-bind (parse-rules validate-rules)
-                              (parse+validate-list-rules
-                               (cons (list-entry-variable rest-entry)
-                                     (list-rest-entry-rules rest-entry)))
+                              (split-parse+validate-rules
+                               (list-rest-entry-rules rest-entry))
                             (list (list-entry-variable rest-entry)
                                   rest-start
                                   parse-rules
@@ -321,7 +304,7 @@
     (mapcar
      (lambda (vkr)
        (multiple-value-bind (parse-rules validate-rules)
-           (parse+validate-rules vkr)
+           (split-parse+validate-rules (cddr vkr))
          (list (car vkr)
                (cadr vkr)
                parse-rules
@@ -731,10 +714,6 @@
                        (values nil nil)))))
         (rec val parsers)))))
 
-(defun validate-fn (val rules)
-  (let ((validator (build-validator rules)))
-    (funcall validator val)))
-
 (defun normalize-validate-rules (rules)
   (if rules
       rules
@@ -745,8 +724,57 @@
       rules
       '(:identity)))
 
-(defun parse-fn (val rules)
-  (funcall (build-parser rules) val))
+(defun %validate (value rules &key field)
+  (let ((rules (normalize-validate-rules rules)))
+    (unless (funcall (build-validator rules) value)
+      (error 'validation-error :field field :value value :rules rules))
+    value))
+
+(defun validate (value rules)
+  "RULES を前方から適用し、成功時は VALUE を返す。
+失敗時は VALIDATION-ERROR を送出する。"
+  (%validate value rules))
+
+(defun %parse (value rules &key field)
+  (let ((rules (normalize-parse-rules rules)))
+    (multiple-value-bind (ok parsed)
+        (funcall (build-parser rules) value)
+      (unless ok
+        (error 'validation-parse-error :field field :value value :rules rules))
+      parsed)))
+
+(defun parse (value rules)
+  "RULES を前方から適用し、変換結果を返す。
+失敗時は VALIDATION-PARSE-ERROR を送出する。"
+  (%parse value rules))
+
+(defun parse+validate (value rules &key field)
+  "RULES の :PARSE で変換し、:VALIDATE で結果を検証して返す。"
+  (multiple-value-bind (parse-rules validate-rules)
+      (split-parse+validate-rules rules)
+    (let ((parsed (%parse value parse-rules :field field)))
+      (when validate-rules
+        (%validate parsed validate-rules :field field))
+      parsed)))
+
+(eval-when (:compile-toplevel :load-toplevel :execute)
+  (defun expand-rule-let (operator bindings body)
+    `(let* ,(loop for binding in bindings
+                  collect (destructuring-bind (var value &optional rules) binding
+                            `(,var (,operator ,value ,rules :field ',var))))
+       ,@body)))
+
+(defmacro validate-let (bindings &body body)
+  "各 (変数 値式 [ルール式]) を検証して LET* の順で束縛する。"
+  (expand-rule-let '%validate bindings body))
+
+(defmacro parse-let (bindings &body body)
+  "各 (変数 値式 [ルール式]) の変換結果を LET* の順で束縛する。"
+  (expand-rule-let '%parse bindings body))
+
+(defmacro parse+validate-let (bindings &body body)
+  "各 (変数 値式 [ルール式]) を変換して検証し、LET* の順で束縛する。"
+  (expand-rule-let 'parse+validate bindings body))
 
 (defun plist->alist (plist)
   (unless (and (listp plist)
@@ -755,14 +783,94 @@
   (loop for cell on plist by #'cddr
         collect (cons (car cell) (cadr cell))))
 
-(defmacro validate-alist (var-key-rules alist &body body)
+(defun visit-list-fields (values rules visit)
+  (let ((rest-entry (member-if (lambda (entry) (eq (car entry) '&rest)) rules)))
+    (when (cdr rest-entry)
+      (error "&rest entry must be the last rule: ~S" rules)))
+  (loop with remaining = values
+        for entry in rules
+        for index from 0
+        do (if (eq (car entry) '&rest)
+               (loop for value in remaining
+                     for rest-index from index
+                     do (funcall visit value (cdr entry) rest-index))
+               (funcall visit (pop remaining) entry index))))
+
+(defun visit-alist-fields (alist rules visit)
+  (loop for (key . field-rules) in rules
+        do (funcall visit (cdr (assoc key alist :test #'equal)) field-rules key)))
+
+(defun validate-list (rules values)
+  "位置ごとの RULES で VALUES を検証し、元のリストを返す。"
+  (visit-list-fields values rules
+                     (lambda (value field-rules index)
+                       (%validate value field-rules :field index)))
+  values)
+
+(defun validate-alist (rules alist)
+  "キーごとの RULES で ALIST を検証し、元の alist を返す。"
+  (visit-alist-fields alist rules
+                      (lambda (value field-rules key)
+                        (%validate value field-rules :field key)))
+  alist)
+
+(defun validate-plist (rules plist)
+  "キーごとの RULES で PLIST を検証し、元の plist を返す。"
+  (validate-alist rules (plist->alist plist))
+  plist)
+
+(defun transform-list-fields (values rules process)
+  (let ((parsed nil))
+    (visit-list-fields values rules
+                       (lambda (value field-rules index)
+                         (push (funcall process value field-rules :field index) parsed)))
+    (nreverse parsed)))
+
+(defun transform-alist-fields (alist rules process)
+  (let ((parsed nil))
+    (visit-alist-fields alist rules
+                        (lambda (value field-rules key)
+                          (push (cons key (funcall process value field-rules :field key))
+                                parsed)))
+    (nreverse parsed)))
+
+(defun transform-plist-fields (plist rules process)
+  (loop for (key . value) in (transform-alist-fields (plist->alist plist) rules process)
+        collect key
+        collect value))
+
+(defun parse-list (rules values)
+  "位置ごとの RULES を適用し、変換結果をリストで返す。"
+  (transform-list-fields values rules #'%parse))
+
+(defun parse-alist (rules alist)
+  "キーごとの RULES を適用し、変換結果をルール順の alist で返す。"
+  (transform-alist-fields alist rules #'%parse))
+
+(defun parse-plist (rules plist)
+  "キーごとの RULES を適用し、変換結果をルール順の plist で返す。"
+  (transform-plist-fields plist rules #'%parse))
+
+(defun parse+validate-list (rules values)
+  "位置ごとの RULES で変換して検証し、変換結果をリストで返す。"
+  (transform-list-fields values rules #'parse+validate))
+
+(defun parse+validate-alist (rules alist)
+  "キーごとの RULES で変換して検証し、変換結果をルール順の alist で返す。"
+  (transform-alist-fields alist rules #'parse+validate))
+
+(defun parse+validate-plist (rules plist)
+  "キーごとの RULES で変換して検証し、変換結果をルール順の plist で返す。"
+  (transform-plist-fields plist rules #'parse+validate))
+
+(defmacro validate-alist-let (var-key-rules alist &body body)
   "alistをバリデーションする。
-(validate-alist ((id :id :required :integer)
+(validate-alist-let ((id :id :required :integer)
                  (name \"name\" :required (:max-length 32))
                  (password \"password\" :required))
     '((:id . 10) (\"name\" . \"your name\") (\"password\" . \"password\"))
   (list id name password)) => (10 \"your name\" \"password\")
-(validate-alist ((id :id))
+(validate-alist-let ((id :id))
     '((:id . 10))
   id) => 10
 
@@ -772,31 +880,31 @@
     `(let* ,(build-validate-alist-value-bindings alist configs)
        ,@body)))
 
-(defmacro validate-plist (var-key-rules plist &body body)
+(defmacro validate-plist-let (var-key-rules plist &body body)
   "plistをバリデーションする。重複キーは先頭要素を採用する。
-(validate-plist ((id :id :required :integer)
+(validate-plist-let ((id :id :required :integer)
                  (name \"name\" :required (:max-length 32))
                  (password \"password\" :required))
     '(:id 10 \"name\" \"your name\" \"password\" \"password\")
   (list id name password)) => (10 \"your name\" \"password\")
-(validate-plist ((id :id))
+(validate-plist-let ((id :id))
     '(:id 10)
   id) => 10"
   (let ((alist (gensym "ALIST-")))
     `(let ((,alist (plist->alist ,plist)))
-       (validate-alist ,var-key-rules ,alist
+       (validate-alist-let ,var-key-rules ,alist
          ,@body))))
 
-(defmacro validate-list (var-rules list-values &body body)
+(defmacro validate-list-let (var-rules list-values &body body)
   "listを定義順でバリデーションする。
-(validate-list ((id :required :integer)
+(validate-list-let ((id :required :integer)
                 (name :required (:max-length 32)))
   '(10 \"your name\")
   (list id name)) => (10 \"your name\")
-(validate-list ((id :integer))
+(validate-list-let ((id :integer))
   '(10)
   id) => 10
-(validate-list ((head :integer)
+(validate-list-let ((head :integer)
                 (tail (&rest :integer)))
   '(1 2 3)
   (list head tail)) => (1 (2 3))
@@ -841,13 +949,13 @@
   `(%validate-value (,var ,value ',var ,@rules)
      ,@body))
 
-(defmacro parse-alist (var-key-rules alist &body body)
+(defmacro parse-alist-let (var-key-rules alist &body body)
   "宣言的なパーサールールでalistの値をパースする。
-(parse-alist ((id :id :integer)
+(parse-alist-let ((id :id :integer)
               (name \"name\" :string))
   '((:id . \"10\") (\"name\" . \"your name\"))
   (list id name)) => (10 \"your name\")
-(parse-alist ((id :id))
+(parse-alist-let ((id :id))
   '((:id . \"10\"))
   id) => \"10\"
 
@@ -861,30 +969,30 @@
          (let* ,(build-parse-alist-value-bindings sym ok parsed alist configs)
            ,@body)))))
 
-(defmacro parse-plist (var-key-rules plist &body body)
+(defmacro parse-plist-let (var-key-rules plist &body body)
   "宣言的なパーサールールでplistの値をパースする。重複キーは先頭要素を採用する。
-(parse-plist ((id :id :integer)
+(parse-plist-let ((id :id :integer)
               (name \"name\" :string))
   '(:id \"10\" \"name\" \"your name\")
   (list id name)) => (10 \"your name\")
-(parse-plist ((id :id))
+(parse-plist-let ((id :id))
   '(:id \"10\")
   id) => \"10\""
   (let ((alist (gensym "ALIST-")))
     `(let ((,alist (plist->alist ,plist)))
-       (parse-alist ,var-key-rules ,alist
+       (parse-alist-let ,var-key-rules ,alist
          ,@body))))
 
-(defmacro parse-list (var-rules list-values &body body)
+(defmacro parse-list-let (var-rules list-values &body body)
   "listを定義順でパースする。
-(parse-list ((id :integer)
+(parse-list-let ((id :integer)
              (name :string))
   '(\"10\" \"your name\")
   (list id name)) => (10 \"your name\")
-(parse-list ((id))
+(parse-list-let ((id))
   '(\"10\")
   id) => \"10\"
-(parse-list ((head :integer)
+(parse-list-let ((head :integer)
              (tail (&rest :integer)))
   '(\"1\" \"2\" \"3\")
   (list head tail)) => (1 (2 3))
@@ -931,9 +1039,9 @@
            (let ((,var ,parsed-sym))
              ,@body))))))
 
-(defmacro parse+validate-alist (var-key-rules alist &body body)
+(defmacro parse+validate-alist-let (var-key-rules alist &body body)
   "alistの値をパースしてからバリデーションする。
-(parse+validate-alist ((id :id (:parse :integer) (:validate :required :integer))
+(parse+validate-alist-let ((id :id (:parse :integer) (:validate :required :integer))
                  (name \"name\" (:parse :string) (:validate :required (:max-length 32))))
   '((:id . \"10\") (\"name\" . \"your name\"))
   (list id name)) => (10 \"your name\")
@@ -949,30 +1057,30 @@
                  sym ok parsed alist configs)
            ,@body)))))
 
-(defmacro parse+validate-plist (var-key-rules plist &body body)
+(defmacro parse+validate-plist-let (var-key-rules plist &body body)
   "plistの値をパースしてからバリデーションする。重複キーは先頭要素を採用する。
-(parse+validate-plist ((id :id (:parse :integer) (:validate :required :integer))
+(parse+validate-plist-let ((id :id (:parse :integer) (:validate :required :integer))
                        (name \"name\" (:parse :string) (:validate :required (:max-length 32))))
   '(:id \"10\" \"name\" \"your name\")
   (list id name)) => (10 \"your name\")
-(parse+validate-plist ((id :id (:parse :integer)))
+(parse+validate-plist-let ((id :id (:parse :integer)))
   '(:id \"10\")
   id) => 10"
   (let ((alist (gensym "ALIST-")))
     `(let ((,alist (plist->alist ,plist)))
-       (parse+validate-alist ,var-key-rules ,alist
+       (parse+validate-alist-let ,var-key-rules ,alist
          ,@body))))
 
-(defmacro parse+validate-list (var-rules list-values &body body)
+(defmacro parse+validate-list-let (var-rules list-values &body body)
   "listを定義順でパースしてからバリデーションする。
-(parse+validate-list ((id (:parse :integer) (:validate :required :integer))
+(parse+validate-list-let ((id (:parse :integer) (:validate :required :integer))
                       (name (:parse :string) (:validate :required (:max-length 32))))
   '(\"10\" \"your name\")
   (list id name)) => (10 \"your name\")
-(parse+validate-list ((id (:parse :integer)))
+(parse+validate-list-let ((id (:parse :integer)))
   '(\"10\")
   id) => 10
-(parse+validate-list ((head (:parse :integer) (:validate :integer))
+(parse+validate-list-let ((head (:parse :integer) (:validate :integer))
                       (tail (&rest (:parse :integer) (:validate :integer))))
   '(\"1\" \"2\" \"3\")
   (list head tail)) => (1 (2 3))
@@ -996,40 +1104,3 @@
              (let ,(append parser-bindings validator-bindings)
                (let* ,value-bindings
                  ,@body))))))))
-
-(defmacro parse+validate-value ((var value &rest sections) &body body)
-  "単一値をパースしてからバリデーションする。
-(parse+validate-value (id \"10\" (:parse :integer) (:validate :required :integer))
-  id) => 10
-(parse+validate-value (id \"10\" (:parse :integer))
-  id) => 10
-
-各呼び出し位置ごとに、ルールはマクロ展開時/ロード時に固定される。"
-  (multiple-value-bind (parse-rules validate-rules)
-      (parse+validate-rules (list* var nil sections))
-    (let ((parser-sym (gensym "PARSER-"))
-          (validator-sym (gensym "VALIDATOR-"))
-          (ok-sym (gensym "OK-"))
-          (parsed-sym (gensym "PARSED-")))
-      `(let ((,parser-sym (load-time-value (build-parser ',parse-rules) t))
-             (,validator-sym ,(if validate-rules
-                                  `(load-time-value
-                                     (build-validator ',validate-rules)
-                                     t)
-                                  nil)))
-         (let ((,var ,value))
-           (multiple-value-bind (,ok-sym ,parsed-sym)
-               (funcall ,parser-sym ,var)
-             (unless ,ok-sym
-               (error 'validation-parse-error
-                      :field ',var
-                      :value ,var
-                      :rules ',parse-rules))
-             (when (and ,validator-sym
-                        (not (funcall ,validator-sym ,parsed-sym)))
-               (error 'validation-error
-                      :field ',var
-                      :value ,parsed-sym
-                      :rules ',validate-rules))
-             (let ((,var ,parsed-sym))
-               ,@body)))))))

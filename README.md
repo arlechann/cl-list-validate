@@ -5,9 +5,9 @@
 
 ## 特徴
 
-- `validate-*`: 検証のみ
-- `parse-*`: 変換のみ
-- `parse+validate-*`: 変換後に検証
+- `validate` / `parse`: ルールのリストを受け取る関数
+- `validate-let` / `parse-let`: 検証済みの値や変換結果を束縛するマクロ
+- `parse+validate` / `parse+validate-let`: 変換後に検証する関数と束縛マクロ
 - `define-validator` / `define-parser` によるルール拡張
 - 失敗時は `validation-error` / `validation-parse-error` を送出
 
@@ -27,10 +27,37 @@ make test
 
 ## 基本例
 
+### 関数と束縛マクロ
+
+```lisp
+(let ((parser-rules '(:trim :integer))
+      (validator-rules '((:min 1))))
+  (list-validate:validate
+   (list-validate:parse " 10 " parser-rules)
+   validator-rules))
+;; => 10
+
+(let ((input '(:id "10" :name "alice")))
+  (list-validate:parse-let ((id (getf input :id) '(:integer)))
+    (list-validate:validate-let ((name (getf input :name) '(:string)))
+      (list id name))))
+;; => (10 "alice")
+```
+
+`(validate value rules)` は成功時に元の値を返し、`(parse value rules)` は変換結果を返します。`rules` は適用順に並べたルールのリストで、`nil` なら入力値をそのまま返します。
+
+束縛マクロでは各束縛を `(変数 値式 [ルール式])` の形で指定します。ルール式は省略できます。束縛順は `let*` と同じで、後続の値式やルール式は先に束縛された変数を参照できます。失敗時の条件には束縛する変数のシンボルが入ります。
+
 ### alist
 
 ```lisp
 (list-validate:parse+validate-alist
+ '((:id (:parse :integer) (:validate :required :integer))
+   ("name" (:parse :string) (:validate :required (:max-length 32))))
+ '((:id . "10") ("name" . "alice")))
+;; => ((:id . 10) ("name" . "alice"))
+
+(list-validate:parse+validate-alist-let
     ((id :id (:parse :integer) (:validate :required :integer))
      (name "name" (:parse :string) (:validate :required (:max-length 32))))
   '((:id . "10") ("name" . "alice"))
@@ -41,7 +68,11 @@ make test
 ### list
 
 ```lisp
-(list-validate:parse-list
+(list-validate:parse-list '((:integer) (&rest :integer))
+                          '("1" "2" "3"))
+;; => (1 2 3)
+
+(list-validate:parse-list-let
     ((head :integer)
      (tail (&rest :integer)))
   '("1" "2" "3")
@@ -49,23 +80,53 @@ make test
 ;; => (1 (2 3))
 ```
 
+### alist・plist の関数と束縛マクロ
+
+```lisp
+(let ((rules '((:id :trim :integer) ("name" :trim))))
+  (list-validate:parse-plist rules '("name" " alice " :id "10" :extra t)))
+;; => (:id 10 "name" "alice")
+
+(list-validate:validate-alist-let ((id :id :integer)
+                                   (name "name" :string))
+    '((:id . 10) ("name" . "alice"))
+  (list id name))
+;; => (10 "alice")
+```
+
+コレクション用の関数は `(validate-list rules input)` や `(parse-alist rules input)` のように、ルールを先に、入力を後に取ります。list は位置ごとにルールのリストを並べ、末尾に `(&rest ルール ...)` を指定できます。alist・plist は `(キー ルール ...)` を並べます。指定した位置やキーに値がなければ `nil` を使い、重複キーは入力の先頭の値を使います。
+
+`validate-*` 関数は成功時に元の入力を返します。`parse-*` と `parse+validate-*` の関数は指定した項目をルール順に変換し、入力と同じ形式で返します。失敗時の条件には、list なら0始まりの位置、alist・plist ならキーが入ります。
+
+束縛マクロは `(parse-list-let 束縛指定 入力 本体 ...)` の形です。alist・plist では `(変数 キー ルール ...)`、list では `(変数 ルール ...)` を指定します。list の末尾は `(変数 (&rest ルール ...))` で残りの要素をまとめて束縛できます。
+
 ### 単一値
 
 ```lisp
-(list-validate:validate-value (id 10 :required :integer) id)
+(list-validate:validate 10 '(:required :integer))
 ;; => 10
 
-(list-validate:parse-value (id "10" :integer) id)
+(list-validate:parse "10" '(:integer))
 ;; => 10
 
-(list-validate:parse+validate-value
-    (id "10" (:parse :integer) (:validate :required :integer))
+(list-validate:parse+validate "10"
+                              '((:parse :integer) (:validate :required :integer)))
+;; => 10
+
+(list-validate:parse+validate-let
+    ((id "10" '((:parse :integer) (:validate :required :integer))))
   id)
 ;; => 10
 ```
 
+`parse+validate` のルールは `(:parse ...)` と `(:validate ...)` のリストです。コレクションでは項目ごとに同じルールを指定し、その項目の変換と検証が成功してから次の項目に進みます。パースの指定を省略するとそのままの値を使い、検証の指定を省略すると変換結果をそのまま返します。
+
 ## 主な公開インターフェース
 
+- `validate`
+- `parse`
+- `validate-let`
+- `parse-let`
 - `validate-alist`
 - `validate-plist`
 - `validate-list`
@@ -74,10 +135,20 @@ make test
 - `parse-plist`
 - `parse-list`
 - `parse-value`
+- `validate-alist-let`
+- `validate-plist-let`
+- `validate-list-let`
+- `parse-alist-let`
+- `parse-plist-let`
+- `parse-list-let`
+- `parse+validate`
 - `parse+validate-alist`
 - `parse+validate-plist`
 - `parse+validate-list`
-- `parse+validate-value`
+- `parse+validate-let`
+- `parse+validate-alist-let`
+- `parse+validate-plist-let`
+- `parse+validate-list-let`
 - `define-validator`
 - `define-parser`
 
@@ -138,8 +209,8 @@ make test
 - `(:not rule)`: 指定 parser が成功したら失敗、失敗したら元値で成功
   - `rule` が成功したら失敗
   - `rule` が失敗したら「元の値」で成功
-  - 例: `(:not :string)` に `10` を渡すと成功して `10` を返す
-  - 例: `(:not :string)` に `"abc"` を渡すと失敗
+  - 例: `(:not :integer)` に `"abc"` を渡すと成功して `"abc"` を返す
+  - 例: `(:not :integer)` に `"10"` を渡すと失敗
 - `(:chain &rest rules)`: `:and` 同様に前から順に parser を適用
 - `(:list &rest rules)`: `sequence` を `list` に変換し、 `rules` で要素単位でパース
 - `(:map rule)`: `sequence` の全要素に同一 parser を適用
@@ -150,107 +221,109 @@ make test
 
 ```lisp
 ;; :required
-(list-validate:validate-value (v "x" :required) v) ; => "x"
+(list-validate:validate "x" '(:required)) ; => "x"
 ;; :pass
-(list-validate:validate-value (v nil :pass) v) ; => NIL
+(list-validate:validate nil '(:pass)) ; => NIL
 ;; :optional
-(list-validate:validate-value (v nil :optional :integer) v) ; => NIL
+(list-validate:validate nil '(:optional :integer)) ; => NIL
 ;; :integer
-(list-validate:validate-value (v 10 :integer) v) ; => 10
+(list-validate:validate 10 '(:integer)) ; => 10
 ;; :string
-(list-validate:validate-value (v "abc" :string) v) ; => "abc"
+(list-validate:validate "abc" '(:string)) ; => "abc"
 ;; :number
-(list-validate:validate-value (v 1.5 :number) v) ; => 1.5
+(list-validate:validate 1.5 '(:number)) ; => 1.5
 ;; :float
-(list-validate:validate-value (v 1.5 :float) v) ; => 1.5
+(list-validate:validate 1.5 '(:float)) ; => 1.5
 ;; :null
-(list-validate:validate-value (v nil :null) v) ; => NIL
+(list-validate:validate nil '(:null)) ; => NIL
 ;; :upper-string
-(list-validate:validate-value (v "ABC" :upper-string) v) ; => "ABC"
+(list-validate:validate "ABC" '(:upper-string)) ; => "ABC"
 ;; :lower-string
-(list-validate:validate-value (v "abc" :lower-string) v) ; => "abc"
+(list-validate:validate "abc" '(:lower-string)) ; => "abc"
 ;; (:or ...)
-(list-validate:validate-value (v 10 (:or :integer :string)) v) ; => 10
+(list-validate:validate 10 '((:or :integer :string))) ; => 10
 ;; (:and ...)
-(list-validate:validate-value (v 10 (:and :required :integer)) v) ; => 10
+(list-validate:validate 10 '((:and :required :integer))) ; => 10
 ;; (:not ...)
-(list-validate:validate-value (v "abc" (:not :integer)) v) ; => "abc"
+(list-validate:validate "abc" '((:not :integer))) ; => "abc"
 ;; (:min n)
-(list-validate:validate-value (v 10 (:min 5)) v) ; => 10
+(list-validate:validate 10 '((:min 5))) ; => 10
 ;; (:max n)
-(list-validate:validate-value (v 10 (:max 20)) v) ; => 10
+(list-validate:validate 10 '((:max 20))) ; => 10
 ;; (:between a b)
-(list-validate:validate-value (v 10 (:between 1 20)) v) ; => 10
+(list-validate:validate 10 '((:between 1 20))) ; => 10
 ;; (:min-length n)
-(list-validate:validate-value (v "abcd" (:min-length 3)) v) ; => "abcd"
+(list-validate:validate "abcd" '((:min-length 3))) ; => "abcd"
 ;; (:length n)
-(list-validate:validate-value (v "abcd" (:length 4)) v) ; => "abcd"
+(list-validate:validate "abcd" '((:length 4))) ; => "abcd"
 ;; (:max-length n)
-(list-validate:validate-value (v #(1 2 3) (:max-length 3)) v) ; => #(1 2 3)
+(list-validate:validate #(1 2 3) '((:max-length 3))) ; => #(1 2 3)
 ;; (:one-of values)
-(list-validate:validate-value (v :draft (:one-of (:draft :published))) v) ; => :DRAFT
+(list-validate:validate :draft '((:one-of (:draft :published)))) ; => :DRAFT
 ;; (:list ...)
-(list-validate:validate-value (v '(1 "a") (:list :integer :string)) v) ; => (1 "a")
+(list-validate:validate '(1 "a") '((:list :integer :string))) ; => (1 "a")
 ;; (:alist ...)
-(list-validate:validate-value (v '((:id . 10) ("name" . "alice"))
-                                  (:alist :id :integer "name" :string))
-  v) ; => ((:ID . 10) ("name" . "alice"))
+(list-validate:validate '((:id . 10) ("name" . "alice"))
+                        '((:alist :id :integer "name" :string)))
+;; => ((:ID . 10) ("name" . "alice"))
 ;; (:plist ...)
-(list-validate:validate-value (v '(:id 10 "name" "alice")
-                                  (:plist :id :integer "name" :string))
-  v) ; => (:ID 10 "name" "alice")
+(list-validate:validate '(:id 10 "name" "alice")
+                        '((:plist :id :integer "name" :string)))
+;; => (:ID 10 "name" "alice")
 ```
 
 ### Parser 例
 
 ```lisp
 ;; :identity
-(list-validate:parse-value (v "x" :identity) v) ; => "x"
+(list-validate:parse "x" '(:identity)) ; => "x"
 ;; :drop
-(list-validate:parse-value (v "x" :drop) v) ; => NIL
+(list-validate:parse "x" '(:drop)) ; => NIL
 ;; (:default x)
-(list-validate:parse-value (v nil (:default "fallback")) v) ; => "fallback"
+(list-validate:parse nil '((:default "fallback"))) ; => "fallback"
 ;; :integer
-(list-validate:parse-value (v "10" :integer) v) ; => 10
+(list-validate:parse "10" '(:integer)) ; => 10
 ;; :float
-(list-validate:parse-value (v "1.5" :float) v) ; => 1.5
+(list-validate:parse "1.5" '(:float)) ; => 1.5
 ;; :number
-(list-validate:parse-value (v "2.5" :number) v) ; => 2.5
+(list-validate:parse "2.5" '(:number)) ; => 2.5
 ;; :boolean
-(list-validate:parse-value (v "true" :boolean) v) ; => T
+(list-validate:parse "true" '(:boolean)) ; => T
 ;; :keyword
-(list-validate:parse-value (v "name" :keyword) v) ; => :NAME
+(list-validate:parse "name" '(:keyword)) ; => :NAME
 ;; :symbol
-(list-validate:parse-value (v "name" :symbol) v) ; => NAME
+(list-validate:parse "name" '(:symbol)) ; => NAME
 ;; :string
-(list-validate:parse-value (v 123 :string) v) ; => "123"
+(list-validate:parse 123 '(:string)) ; => "123"
 ;; :trim
-(list-validate:parse-value (v "  abc  " :trim) v) ; => "abc"
+(list-validate:parse "  abc  " '(:trim)) ; => "abc"
 ;; :null-if-empty
-(list-validate:parse-value (v "   " :null-if-empty) v) ; => NIL
+(list-validate:parse "   " '(:null-if-empty)) ; => NIL
 ;; :upper-string
-(list-validate:parse-value (v "abC" :upper-string) v) ; => "ABC"
+(list-validate:parse "abC" '(:upper-string)) ; => "ABC"
 ;; :lower-string
-(list-validate:parse-value (v "AbC" :lower-string) v) ; => "abc"
+(list-validate:parse "AbC" '(:lower-string)) ; => "abc"
 ;; (:split sep)
-(list-validate:parse-value (v "a,b,c" (:split ",")) v) ; => ("a" "b" "c")
+(list-validate:parse "a,b,c" '((:split ","))) ; => ("a" "b" "c")
 ;; (:join sep)
-(list-validate:parse-value (v '("a" "b" "c") (:join "-")) v) ; => "a-b-c"
+(list-validate:parse '("a" "b" "c") '((:join "-"))) ; => "a-b-c"
 ;; (:or ...)
-(list-validate:parse-value (v "10" (:or :integer :string)) v) ; => 10
+(list-validate:parse "10" '((:or :integer :string))) ; => 10
 ;; (:and ...)
-(list-validate:parse-value (v "10" (:and :integer :string)) v) ; => "10"
+(list-validate:parse "10" '((:and :integer :string))) ; => "10"
 ;; (:chain ...)
-(list-validate:parse-value (v " 10 " (:chain :trim :integer)) v) ; => 10
+(list-validate:parse " 10 " '((:chain :trim :integer))) ; => 10
 ;; (:not ...)
-(list-validate:parse-value (v 10 (:not :string)) v) ; => 10
+(list-validate:parse "abc" '((:not :integer))) ; => "abc"
 ;; (:list ...)
-(list-validate:parse-value (v '("10" "a") (:list :integer :string)) v) ; => (10 "a")
+(list-validate:parse '("10" "a") '((:list :integer :string))) ; => (10 "a")
 ;; (:map ...)
-(list-validate:parse-value (v #("1" "2" "3") (:map :integer)) v) ; => (1 2 3)
+(list-validate:parse #("1" "2" "3") '((:map :integer))) ; => (1 2 3)
 ```
 
 ## エラー条件
+
+フィールドがない場合、`*-field` リーダーは `nil` を返し、エラーメッセージには値とルールが表示されます。
 
 - `list-validate:validation-error`
   - reader: `validation-error-field`, `validation-error-value`, `validation-error-rules`
